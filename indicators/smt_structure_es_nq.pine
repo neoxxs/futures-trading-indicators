@@ -1,0 +1,497 @@
+//@version=6
+indicator("SMT + Structure ES/NQ", "SMT ES/NQ", overlay = true, max_labels_count = 500, max_lines_count = 500, max_boxes_count = 500)
+
+// ── Inputs ─────────────────────────────────────────────────────────────
+grpSym  = "Symbols"
+grpSig  = "Signal engine"
+grpFil  = "Filters"
+grpZone = "Zones (OB / FVG)"
+grpDisp = "Display"
+
+otherIn     = input.symbol("", "Comparison symbol (blank = auto ES <-> NQ)", group = grpSym, tooltip = "The chart symbol is always Symbol A. Leave blank to compare ES/MES charts with NQ and NQ/MNQ charts with ES.")
+
+pivLen      = input.int(3,  "Pivot strength (bars each side)", minval = 1, maxval = 15, group = grpSig)
+tol         = input.int(3,  "Max bar offset between matching swings", minval = 0, maxval = 12, group = grpSig)
+maxGap      = input.int(60, "Max bars between compared swings", minval = 5, maxval = 400, group = grpSig, tooltip = "Ignore divergences between swings further apart than this.")
+entryWindow = input.int(30, "Setup lifetime (bars)", minval = 5, maxval = 200, group = grpSig)
+entryMode   = input.string("Retest", "Entry mode", options = ["Breakout", "Retest"], group = grpSig)
+stopBuf     = input.int(2, "Stop buffer (ticks beyond swing)", minval = 0, maxval = 50, group = grpSig)
+
+useSweep    = input.bool(true, "Require liquidity sweep + reclaim", group = grpFil)
+useHTF      = input.bool(true, "HTF bias filter", group = grpFil)
+htfTF       = input.timeframe("60", "HTF bias timeframe", group = grpFil)
+useSession  = input.bool(true, "Session filter (NY time)", group = grpFil)
+sess1       = input.session("0830-1100", "Session 1", group = grpFil)
+sess2       = input.session("1330-1600", "Session 2", group = grpFil)
+useCorr     = input.bool(true, "Correlation health filter", group = grpFil)
+corrLen     = input.int(50, "Correlation lookback (bars)", minval = 20, maxval = 300, group = grpFil)
+minCorr     = input.float(0.5, "Min ES/NQ return correlation", minval = 0.0, maxval = 1.0, step = 0.05, group = grpFil)
+minScore    = input.int(3, "Minimum confluence score (0-4)", minval = 0, maxval = 4, group = grpFil)
+
+obLookback  = input.int(10, "OB search lookback (bars)", minval = 3, maxval = 30, group = grpZone)
+maxOB       = input.int(5,  "Max order blocks per side", minval = 1, maxval = 20, group = grpZone)
+obBodyOnly  = input.bool(false, "OB zone = candle body only", group = grpZone)
+fvgMin      = input.float(0.0, "Min FVG size (points)", minval = 0.0, group = grpZone)
+maxFVG      = input.int(5, "Max FVGs per side", minval = 1, maxval = 20, group = grpZone)
+
+showSMT     = input.bool(true, "SMT labels + lines", group = grpDisp)
+showStruct  = input.bool(true, "BOS / MSS markings", group = grpDisp)
+showEntries = input.bool(true, "Entry labels", group = grpDisp)
+showOB      = input.bool(true, "Order blocks", group = grpDisp)
+showFVG     = input.bool(true, "Fair value gaps", group = grpDisp)
+showRR      = input.bool(true, "SL / R-multiple targets", group = grpDisp)
+showTable   = input.bool(true, "Status table", group = grpDisp)
+
+// ── Helpers ────────────────────────────────────────────────────────────
+drawRR(float ep, float sl, bool isLong) =>
+    float rk = math.abs(ep - sl)
+    if rk > syminfo.mintick
+        int x2 = bar_index + 20
+        line.new(bar_index, sl, x2, sl, color = color.new(color.red, 20), width = 1)
+        line.new(bar_index, ep, x2, ep, color = color.gray, style = line.style_dotted)
+        label.new(x2, sl, "SL", style = label.style_none, textcolor = color.red, size = size.tiny)
+        for m = 1 to 3
+            float tp = isLong ? ep + m * rk : ep - m * rk
+            line.new(bar_index, tp, x2, tp, color = color.new(color.green, 30), style = line.style_dotted)
+            label.new(x2, tp, str.tostring(m) + "R", style = label.style_none, textcolor = color.new(color.green, 20), size = size.tiny)
+
+scoreOf(bool htfOK, bool viaMSS, bool zoneOverlap, bool quickRej) =>
+    (htfOK ? 1 : 0) + (viaMSS ? 1 : 0) + (zoneOverlap ? 1 : 0) + (quickRej ? 1 : 0)
+
+// ── Data ───────────────────────────────────────────────────────────────
+// Symbol A is the chart itself, so SMT swings, structure, zones and stops all use the same prices.
+bool   isNQ     = syminfo.root == "NQ" or syminfo.root == "MNQ"
+string symB     = otherIn == "" ? (isNQ ? "CME_MINI:ES1!" : "CME_MINI:NQ1!") : otherIn
+
+[highB, lowB, closeB] = request.security(symB, timeframe.period, [high, low, close])
+// Non-repainting HTF bias: last CONFIRMED HTF bar only.
+[htfC, htfE] = request.security(syminfo.tickerid, htfTF, [close[1], ta.ema(close, 50)[1]], lookahead = barmerge.lookahead_on)
+
+htfBull   = htfC > htfE
+corr      = ta.correlation(ta.change(close), ta.change(closeB), corrLen)
+inSession = not na(time(timeframe.period, sess1, "America/New_York")) or not na(time(timeframe.period, sess2, "America/New_York"))
+
+sessOK     = not useSession or inSession
+htfLongOK  = not useHTF or htfBull
+htfShortOK = not useHTF or not htfBull
+corrOK     = not useCorr or corr >= minCorr
+
+// ── SMT swing detection ────────────────────────────────────────────────
+// Each symbol's swing is compared with the OTHER symbol's extreme over the same window,
+// so a divergence is caught even when the lagging symbol prints no pivot of its own.
+lenWin = pivLen + tol + 1
+bHiWin = ta.highest(highB, lenWin)
+bLoWin = ta.lowest(lowB, lenWin)
+aHiWin = ta.highest(high, lenWin)
+aLoWin = ta.lowest(low, lenWin)
+
+phA = ta.pivothigh(high, pivLen, pivLen)
+plA = ta.pivotlow(low, pivLen, pivLen)
+phB = ta.pivothigh(highB, pivLen, pivLen)
+plB = ta.pivotlow(lowB, pivLen, pivLen)
+
+// highs anchored on A
+var float aH1 = na
+var float aH2 = na
+var float bAtAH1 = na
+var float bAtAH2 = na
+var int   aH1b = na
+var int   aH2b = na
+// highs anchored on B
+var float bH1 = na
+var float bH2 = na
+var float aAtBH1 = na
+var float aAtBH2 = na
+var int   bH1b = na
+var int   bH2b = na
+// lows anchored on A
+var float aL1 = na
+var float aL2 = na
+var float bAtAL1 = na
+var float bAtAL2 = na
+var int   aL1b = na
+var int   aL2b = na
+// lows anchored on B
+var float bL1 = na
+var float bL2 = na
+var float aAtBL1 = na
+var float aAtBL2 = na
+var int   bL1b = na
+var int   bL2b = na
+
+if not na(phA)
+    aH2 := aH1
+    bAtAH2 := bAtAH1
+    aH2b := aH1b
+    aH1 := phA
+    bAtAH1 := bHiWin
+    aH1b := bar_index - pivLen
+if not na(phB)
+    bH2 := bH1
+    aAtBH2 := aAtBH1
+    bH2b := bH1b
+    bH1 := phB
+    aAtBH1 := aHiWin
+    bH1b := bar_index - pivLen
+if not na(plA)
+    aL2 := aL1
+    bAtAL2 := bAtAL1
+    aL2b := aL1b
+    aL1 := plA
+    bAtAL1 := bLoWin
+    aL1b := bar_index - pivLen
+if not na(plB)
+    bL2 := bL1
+    aAtBL2 := aAtBL1
+    bL2b := bL1b
+    bL1 := plB
+    aAtBL1 := aLoWin
+    bL1b := bar_index - pivLen
+
+var int lastBearSMT = -100000
+var int lastBullSMT = -100000
+
+bearSMT = false
+bool  bearSweptA = false
+float smtHiCur = na
+float smtHiPrev = na
+float bHiPrevRef = na
+int   smtHiCurBar = na
+int   smtHiPrevBar = na
+
+if not na(phA) and not na(aH2) and aH1b - aH2b <= maxGap and bar_index - lastBearSMT > tol
+    if (aH1 > aH2) != (bAtAH1 > bAtAH2)
+        bearSMT := true
+        bearSweptA := aH1 > aH2
+        smtHiCur := aH1
+        smtHiPrev := aH2
+        bHiPrevRef := bAtAH2
+        smtHiCurBar := aH1b
+        smtHiPrevBar := aH2b
+if not bearSMT and not na(phB) and not na(bH2) and not na(aAtBH2) and bH1b - bH2b <= maxGap and bar_index - lastBearSMT > tol
+    if (bH1 > bH2) != (aAtBH1 > aAtBH2)
+        bearSMT := true
+        bearSweptA := aAtBH1 > aAtBH2
+        smtHiCur := aAtBH1
+        smtHiPrev := aAtBH2
+        bHiPrevRef := bH2
+        smtHiCurBar := bH1b
+        smtHiPrevBar := bH2b
+if bearSMT
+    lastBearSMT := bar_index
+
+bullSMT = false
+bool  bullSweptA = false
+float smtLoCur = na
+float smtLoPrev = na
+float bLoPrevRef = na
+int   smtLoCurBar = na
+int   smtLoPrevBar = na
+
+if not na(plA) and not na(aL2) and aL1b - aL2b <= maxGap and bar_index - lastBullSMT > tol
+    if (aL1 < aL2) != (bAtAL1 < bAtAL2)
+        bullSMT := true
+        bullSweptA := aL1 < aL2
+        smtLoCur := aL1
+        smtLoPrev := aL2
+        bLoPrevRef := bAtAL2
+        smtLoCurBar := aL1b
+        smtLoPrevBar := aL2b
+if not bullSMT and not na(plB) and not na(bL2) and not na(aAtBL2) and bL1b - bL2b <= maxGap and bar_index - lastBullSMT > tol
+    if (bL1 < bL2) != (aAtBL1 < aAtBL2)
+        bullSMT := true
+        bullSweptA := aAtBL1 < aAtBL2
+        smtLoCur := aAtBL1
+        smtLoPrev := aAtBL2
+        bLoPrevRef := bL2
+        smtLoCurBar := bL1b
+        smtLoPrevBar := bL2b
+if bullSMT
+    lastBullSMT := bar_index
+
+// sweep + reclaim: the symbol that took the prior swing must close back inside it
+bullSweepOK = bullSMT and (bullSweptA ? close > smtLoPrev : closeB > bLoPrevRef)
+bearSweepOK = bearSMT and (bearSweptA ? close < smtHiPrev : closeB < bHiPrevRef)
+
+// ── Market structure (BOS / MSS) ───────────────────────────────────────
+phC = phA
+plC = plA
+
+var float swingHi = na
+var int   swingHiBar = na
+var bool  hiBroken = true
+var float swingLo = na
+var int   swingLoBar = na
+var bool  loBroken = true
+
+if not na(phC)
+    swingHi := phC
+    swingHiBar := bar_index - pivLen
+    hiBroken := false
+if not na(plC)
+    swingLo := plC
+    swingLoBar := bar_index - pivLen
+    loBroken := false
+
+var int trend = 0
+bullBOS = false
+bullMSS = false
+bearBOS = false
+bearMSS = false
+
+if not hiBroken and not na(swingHi) and close > swingHi
+    hiBroken := true
+    if trend == 1
+        bullBOS := true
+    else
+        bullMSS := true
+    trend := 1
+if not loBroken and not na(swingLo) and close < swingLo
+    loBroken := true
+    if trend == -1
+        bearBOS := true
+    else
+        bearMSS := true
+    trend := -1
+
+// ── Order blocks ───────────────────────────────────────────────────────
+// Zones are tracked even when hidden, so Retest entries work with the display off.
+var bullBoxes = array.new<box>()
+var bearBoxes = array.new<box>()
+var int lastBullOB = -1
+var int lastBearOB = -1
+
+obCol(color c, int t) => showOB ? color.new(c, t) : color.new(c, 100)
+fvCol(color c, int t) => showFVG ? color.new(c, t) : color.new(c, 100)
+
+if bullBOS or bullMSS
+    int obIdx = -1
+    for i = 1 to obLookback
+        if close[i] < open[i]
+            obIdx := i
+            break
+    if obIdx > 0 and bar_index - obIdx != lastBullOB
+        lastBullOB := bar_index - obIdx
+        float obTop = obBodyOnly ? math.max(open[obIdx], close[obIdx]) : high[obIdx]
+        float obBot = obBodyOnly ? math.min(open[obIdx], close[obIdx]) : low[obIdx]
+        array.push(bullBoxes, box.new(bar_index - obIdx, obTop, bar_index, obBot, border_color = obCol(color.teal, 50), border_width = 1, extend = extend.right, bgcolor = obCol(color.teal, 88), text = "OB", text_size = size.tiny, text_color = obCol(color.teal, 30), text_halign = text.align_right))
+        if array.size(bullBoxes) > maxOB
+            box.delete(array.shift(bullBoxes))
+
+if bearBOS or bearMSS
+    int obIdx2 = -1
+    for i = 1 to obLookback
+        if close[i] > open[i]
+            obIdx2 := i
+            break
+    if obIdx2 > 0 and bar_index - obIdx2 != lastBearOB
+        lastBearOB := bar_index - obIdx2
+        float obTop2 = obBodyOnly ? math.max(open[obIdx2], close[obIdx2]) : high[obIdx2]
+        float obBot2 = obBodyOnly ? math.min(open[obIdx2], close[obIdx2]) : low[obIdx2]
+        array.push(bearBoxes, box.new(bar_index - obIdx2, obTop2, bar_index, obBot2, border_color = obCol(color.red, 50), border_width = 1, extend = extend.right, bgcolor = obCol(color.red, 88), text = "OB", text_size = size.tiny, text_color = obCol(color.red, 30), text_halign = text.align_right))
+        if array.size(bearBoxes) > maxOB
+            box.delete(array.shift(bearBoxes))
+
+// ── Fair value gaps ────────────────────────────────────────────────────
+var bullFvg = array.new<box>()
+var bearFvg = array.new<box>()
+
+if low > high[2] and (low - high[2]) >= fvgMin
+    array.push(bullFvg, box.new(bar_index - 2, low, bar_index, high[2], border_color = fvCol(color.blue, 60), border_width = 1, extend = extend.right, bgcolor = fvCol(color.blue, 90), text = "FVG", text_size = size.tiny, text_color = fvCol(color.blue, 40), text_halign = text.align_right))
+    if array.size(bullFvg) > maxFVG
+        box.delete(array.shift(bullFvg))
+if high < low[2] and (low[2] - high) >= fvgMin
+    array.push(bearFvg, box.new(bar_index - 2, low[2], bar_index, high, border_color = fvCol(color.orange, 60), border_width = 1, extend = extend.right, bgcolor = fvCol(color.orange, 90), text = "FVG", text_size = size.tiny, text_color = fvCol(color.orange, 40), text_halign = text.align_right))
+    if array.size(bearFvg) > maxFVG
+        box.delete(array.shift(bearFvg))
+
+// remove violated zones
+if array.size(bullBoxes) > 0
+    for i = array.size(bullBoxes) - 1 to 0
+        b = array.get(bullBoxes, i)
+        if close < box.get_bottom(b)
+            box.delete(b)
+            array.remove(bullBoxes, i)
+if array.size(bearBoxes) > 0
+    for i = array.size(bearBoxes) - 1 to 0
+        b2 = array.get(bearBoxes, i)
+        if close > box.get_top(b2)
+            box.delete(b2)
+            array.remove(bearBoxes, i)
+if array.size(bullFvg) > 0
+    for i = array.size(bullFvg) - 1 to 0
+        f = array.get(bullFvg, i)
+        if close < box.get_bottom(f)
+            box.delete(f)
+            array.remove(bullFvg, i)
+if array.size(bearFvg) > 0
+    for i = array.size(bearFvg) - 1 to 0
+        f2 = array.get(bearFvg, i)
+        if close > box.get_top(f2)
+            box.delete(f2)
+            array.remove(bearFvg, i)
+
+// nearest retest levels: the highest bullish zone top BELOW price / lowest bearish zone bottom ABOVE price
+float rzTopL = na
+if array.size(bullBoxes) > 0
+    for bx in bullBoxes
+        float t = box.get_top(bx)
+        if t < high[1]
+            rzTopL := na(rzTopL) ? t : math.max(rzTopL, t)
+if array.size(bullFvg) > 0
+    for bx in bullFvg
+        float t = box.get_top(bx)
+        if t < high[1]
+            rzTopL := na(rzTopL) ? t : math.max(rzTopL, t)
+float rzBotS = na
+if array.size(bearBoxes) > 0
+    for bx in bearBoxes
+        float bt = box.get_bottom(bx)
+        if bt > low[1]
+            rzBotS := na(rzBotS) ? bt : math.min(rzBotS, bt)
+if array.size(bearFvg) > 0
+    for bx in bearFvg
+        float bt = box.get_bottom(bx)
+        if bt > low[1]
+            rzBotS := na(rzBotS) ? bt : math.min(rzBotS, bt)
+
+// OB / FVG overlap (confluence criterion)
+bool bullOverlap = false
+if array.size(bullBoxes) > 0 and array.size(bullFvg) > 0
+    box loOB = array.get(bullBoxes, array.size(bullBoxes) - 1)
+    box loFV = array.get(bullFvg, array.size(bullFvg) - 1)
+    bullOverlap := box.get_bottom(loOB) <= box.get_top(loFV) and box.get_top(loOB) >= box.get_bottom(loFV)
+bool bearOverlap = false
+if array.size(bearBoxes) > 0 and array.size(bearFvg) > 0
+    box shOB = array.get(bearBoxes, array.size(bearBoxes) - 1)
+    box shFV = array.get(bearFvg, array.size(bearFvg) - 1)
+    bearOverlap := box.get_top(shOB) >= box.get_bottom(shFV) and box.get_bottom(shOB) <= box.get_top(shFV)
+
+// ── Entry engine ───────────────────────────────────────────────────────
+var bool  pendLong = false
+var int   pendLongBar = na
+var float longStop = na
+var bool  armedLong = false
+var int   armedLongBar = na
+var bool  armedLongMSS = false
+var bool  pendShort = false
+var int   pendShortBar = na
+var float shortStop = na
+var bool  armedShort = false
+var int   armedShortBar = na
+var bool  armedShortMSS = false
+
+if pendLong and (bar_index - pendLongBar > entryWindow or close < longStop)
+    pendLong := false
+if pendShort and (bar_index - pendShortBar > entryWindow or close > shortStop)
+    pendShort := false
+if armedLong and (bar_index - armedLongBar > entryWindow or close < longStop or bearMSS)
+    armedLong := false
+if armedShort and (bar_index - armedShortBar > entryWindow or close > shortStop or bullMSS)
+    armedShort := false
+
+float buf = stopBuf * syminfo.mintick
+if bullSMT and corrOK and (not useSweep or bullSweepOK)
+    pendLong := true
+    pendLongBar := bar_index
+    longStop := smtLoCur - buf
+if bearSMT and corrOK and (not useSweep or bearSweepOK)
+    pendShort := true
+    pendShortBar := bar_index
+    shortStop := smtHiCur + buf
+
+longEntry = false
+shortEntry = false
+int   entryScore = 0
+float entryPx = na
+
+if pendLong and (bullMSS or bullBOS)
+    pendLong := false
+    if entryMode == "Breakout"
+        int s = scoreOf(htfBull, bullMSS, bullOverlap, false)
+        if sessOK and htfLongOK and s >= minScore and close > longStop
+            longEntry := true
+            entryScore := s
+            entryPx := close
+    else
+        armedLong := true
+        armedLongBar := bar_index
+        armedLongMSS := bullMSS
+if pendShort and (bearMSS or bearBOS)
+    pendShort := false
+    if entryMode == "Breakout"
+        int s = scoreOf(not htfBull, bearMSS, bearOverlap, false)
+        if sessOK and htfShortOK and s >= minScore and close < shortStop
+            shortEntry := true
+            entryScore := s
+            entryPx := close
+    else
+        armedShort := true
+        armedShortBar := bar_index
+        armedShortMSS := bearMSS
+
+// Retest: fill at the zone edge (or the open on a gap through it), never on the arming bar itself
+if armedLong and bar_index > armedLongBar and not na(rzTopL) and rzTopL > longStop and low <= rzTopL and sessOK and htfLongOK
+    int s = scoreOf(htfBull, armedLongMSS, bullOverlap, close > rzTopL)
+    if s >= minScore
+        longEntry := true
+        entryScore := s
+        entryPx := math.min(open, rzTopL)
+        armedLong := false
+if armedShort and bar_index > armedShortBar and not na(rzBotS) and rzBotS < shortStop and high >= rzBotS and sessOK and htfShortOK
+    int s = scoreOf(not htfBull, armedShortMSS, bearOverlap, close < rzBotS)
+    if s >= minScore
+        shortEntry := true
+        entryScore := s
+        entryPx := math.max(open, rzBotS)
+        armedShort := false
+
+// ── Drawings ───────────────────────────────────────────────────────────
+string otherName = str.contains(symB, "NQ") ? "NQ" : str.contains(symB, "ES") ? "ES" : "B"
+if bearSMT and showSMT
+    line.new(smtHiPrevBar, smtHiPrev, smtHiCurBar, smtHiCur, color = color.red, style = line.style_dashed, width = 2)
+    label.new(smtHiCurBar, smtHiCur, "SMT ▼", style = label.style_label_down, color = color.red, textcolor = color.white, size = size.small, tooltip = (bearSweptA ? syminfo.root : otherName) + " took the prior high; the other failed")
+if bullSMT and showSMT
+    line.new(smtLoPrevBar, smtLoPrev, smtLoCurBar, smtLoCur, color = color.teal, style = line.style_dashed, width = 2)
+    label.new(smtLoCurBar, smtLoCur, "SMT ▲", style = label.style_label_up, color = color.teal, textcolor = color.white, size = size.small, tooltip = (bullSweptA ? syminfo.root : otherName) + " took the prior low; the other failed")
+
+if (bullBOS or bullMSS) and showStruct
+    line.new(swingHiBar, swingHi, bar_index, swingHi, color = color.new(color.teal, 20), width = 1)
+    label.new(int(math.avg(swingHiBar, bar_index)), swingHi, bullMSS ? "MSS" : "BOS", style = label.style_none, textcolor = color.teal, size = size.small)
+if (bearBOS or bearMSS) and showStruct
+    line.new(swingLoBar, swingLo, bar_index, swingLo, color = color.new(color.red, 20), width = 1)
+    label.new(int(math.avg(swingLoBar, bar_index)), swingLo, bearMSS ? "MSS" : "BOS", style = label.style_none, textcolor = color.red, size = size.small)
+
+plotshape(armedLong and not armedLong[1], "Long armed", shape.circle, location.belowbar, color.new(color.teal, 20), size = size.tiny)
+plotshape(armedShort and not armedShort[1], "Short armed", shape.circle, location.abovebar, color.new(color.red, 20), size = size.tiny)
+
+if longEntry and showEntries
+    label.new(bar_index, low, "LONG ▲ " + str.tostring(entryScore) + "/4", style = label.style_label_up, color = color.green, textcolor = color.white, size = size.normal)
+if shortEntry and showEntries
+    label.new(bar_index, high, "SHORT ▼ " + str.tostring(entryScore) + "/4", style = label.style_label_down, color = color.red, textcolor = color.white, size = size.normal)
+
+if longEntry and showRR
+    drawRR(entryPx, longStop, true)
+if shortEntry and showRR
+    drawRR(entryPx, shortStop, false)
+
+bgcolor(longEntry ? color.new(color.green, 80) : shortEntry ? color.new(color.red, 80) : bullSMT ? color.new(color.teal, 90) : bearSMT ? color.new(color.red, 90) : na)
+
+// ── Status table ───────────────────────────────────────────────────────
+var table info = table.new(position.top_right, 1, 4)
+if showTable and barstate.islast
+    table.cell(info, 0, 0, syminfo.root + " vs " + otherName, text_color = color.gray, text_size = size.small)
+    table.cell(info, 0, 1, "HTF: " + (htfBull ? "Bull" : "Bear"), text_color = htfBull ? color.teal : color.red, text_size = size.small)
+    table.cell(info, 0, 2, "Corr: " + str.tostring(corr, "#.##"), text_color = corrOK ? color.gray : color.orange, text_size = size.small)
+    table.cell(info, 0, 3, "Trend: " + (trend == 1 ? "Bull" : trend == -1 ? "Bear" : "—"), text_color = trend == 1 ? color.teal : trend == -1 ? color.red : color.gray, text_size = size.small)
+
+// ── Alerts ─────────────────────────────────────────────────────────────
+alertcondition(bearSMT,    "SMT Bearish (highs)", "Bearish SMT divergence at swing highs (ES/NQ)")
+alertcondition(bullSMT,    "SMT Bullish (lows)",  "Bullish SMT divergence at swing lows (ES/NQ)")
+alertcondition(bullMSS,    "Bullish MSS",         "Bullish market structure shift")
+alertcondition(bearMSS,    "Bearish MSS",         "Bearish market structure shift")
+alertcondition(armedLong and not armedLong[1],   "LONG Armed",  "Long setup armed - watch for OB/FVG retest")
+alertcondition(armedShort and not armedShort[1], "SHORT Armed", "Short setup armed - watch for OB/FVG retest")
+alertcondition(longEntry,  "LONG Entry",          "LONG: confluence-scored entry confirmed")
+alertcondition(shortEntry, "SHORT Entry",         "SHORT: confluence-scored entry confirmed")
+alertcondition(longEntry or shortEntry, "Any Entry", "SMT system entry signal (ES/NQ)")
